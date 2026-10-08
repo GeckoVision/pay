@@ -259,11 +259,7 @@ pub async fn run(
     .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))?;
 
     match response {
-        Ok((body, content_type)) => Ok(CallToolResult::success(body_to_mcp_content(
-            body,
-            content_type.as_deref(),
-            "Request completed.",
-        ))),
+        Ok(result) => Ok(paid_fetch_to_tool_result(result)),
         Err(err) => Ok(pay_error_to_tool_result(err)),
     }
 }
@@ -887,7 +883,119 @@ fn sniff_media_mime(bytes: &[u8]) -> Option<&'static str> {
 /// Result of a paid fetch: raw response body bytes and the content-type the
 /// server advertised. Bytes (not String) so binary payloads — images, PDFs,
 /// octet streams — round-trip without UTF-8 mangling.
-type PaidFetchResult = (Vec<u8>, Option<String>);
+/// The decoded payment receipt, when the response carried one, lets the agent
+/// see what it paid without reading the chain itself.
+struct PaidFetchResult {
+    body: Vec<u8>,
+    content_type: Option<String>,
+    receipt: Option<pay_core::client::receipt::DecodedReceipt>,
+}
+
+impl PaidFetchResult {
+    fn body_only(body: Option<Vec<u8>>, content_type: Option<String>) -> Self {
+        Self {
+            body: body.unwrap_or_default(),
+            content_type,
+            receipt: None,
+        }
+    }
+}
+
+/// Which request produced a completed retry. A server can attach a receipt
+/// header to any response, so only a retry that carried a signed payment may
+/// show one; otherwise the agent would read a payment that never happened.
+/// Mirrors the CLI's `ReceiptProvenance` split.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RetryProvenance {
+    PaidRetry,
+    NonPaymentRetry,
+}
+
+/// The retry a call site sent. Call sites name their kind; only
+/// `retry_provenance` decides whether that kind carried a payment, so the
+/// choice is one tested table instead of a literal at each call site.
+#[derive(Clone, Copy, Debug)]
+enum RetryKind {
+    /// MPP charge, x402 exact or x402 upto, picked across schemes.
+    ChosenCharge,
+    X402Exact,
+    X402Upto,
+    X402Batch,
+    /// The SIWX sign-in retry: it spends credits, it signs no payment.
+    X402SignIn,
+    /// The payment sent after a sign-in that did not grant access.
+    X402SignInPaymentFallback,
+    MppSession,
+    MppSubscription,
+}
+
+/// No wildcard arm: a new kind must state whether it carried a payment.
+fn retry_provenance(kind: RetryKind) -> RetryProvenance {
+    match kind {
+        RetryKind::X402SignIn => RetryProvenance::NonPaymentRetry,
+        RetryKind::ChosenCharge
+        | RetryKind::X402Exact
+        | RetryKind::X402Upto
+        | RetryKind::X402Batch
+        | RetryKind::X402SignInPaymentFallback
+        | RetryKind::MppSession
+        | RetryKind::MppSubscription => RetryProvenance::PaidRetry,
+    }
+}
+
+/// The receipt a paid retry's headers carry, unless the server itself
+/// reports that settlement failed.
+fn paid_receipt(
+    response_headers: &[(String, String)],
+) -> Option<pay_core::client::receipt::DecodedReceipt> {
+    pay_core::client::receipt::decode_response_receipt(response_headers)
+        .filter(|receipt| receipt.decoded.get("success").and_then(Value::as_bool) != Some(false))
+}
+
+/// Body blocks first, unchanged, then one receipt line when there is one.
+fn paid_fetch_to_tool_result(result: PaidFetchResult) -> CallToolResult {
+    let mut content = body_to_mcp_content(
+        result.body,
+        result.content_type.as_deref(),
+        "Request completed.",
+    );
+    if let Some(receipt) = result.receipt.as_ref() {
+        content.push(Content::text(receipt_line(receipt)));
+    }
+    CallToolResult::success(content)
+}
+
+/// One line built only from fields the receipt carries, labelled as the
+/// server's report: the amount is what the server claims, not what the client
+/// signed. It is the raw value, with no decimals or asset to scale it by, so
+/// the line never converts it.
+fn receipt_line(receipt: &pay_core::client::receipt::DecodedReceipt) -> String {
+    let label = format!(
+        "Payment receipt ({}, reported by the server)",
+        receipt.protocol
+    );
+    let mut parts = Vec::new();
+    if let Some(amount) = receipt.decoded.get("amount").and_then(Value::as_str) {
+        parts.push(format!("amount {}", receipt_field(amount)));
+    }
+    if let Some(signature) = receipt.signature.as_deref() {
+        parts.push(format!("tx {}", receipt_field(signature)));
+    }
+    if let Some(network) = receipt.network.as_deref() {
+        parts.push(receipt_field(network));
+    }
+    if parts.is_empty() {
+        label
+    } else {
+        format!("{label}: {}", parts.join(" · "))
+    }
+}
+
+/// Receipt fields come from the server's response headers; drop control
+/// characters so a decoded value cannot break the line.
+fn receipt_field(value: &str) -> String {
+    value.chars().filter(|c| !c.is_control()).collect()
+}
 
 fn hardware_address_matches(expected: Option<&str>, actual: &str) -> bool {
     expected.is_none_or(|expected| actual == expected)
@@ -1186,7 +1294,7 @@ fn do_paid_fetch(
                     );
                 }
             }
-            interpret_retry(fetch_request(&headers)?)
+            interpret_retry(fetch_request(&headers)?, RetryKind::ChosenCharge)
         }
         RunOutcome::X402Challenge {
             challenge,
@@ -1211,7 +1319,7 @@ fn do_paid_fetch(
                     .into_iter()
                     .map(|(name, value)| (name.to_string(), value)),
             );
-            interpret_retry(fetch_request(&headers)?)
+            interpret_retry(fetch_request(&headers)?, RetryKind::X402Exact)
         }
         RunOutcome::X402UptoChallenge {
             challenge,
@@ -1236,7 +1344,7 @@ fn do_paid_fetch(
                     .into_iter()
                     .map(|(name, value)| (name.to_string(), value)),
             );
-            interpret_retry(fetch_request(&headers)?)
+            interpret_retry(fetch_request(&headers)?, RetryKind::X402Upto)
         }
         RunOutcome::X402BatchChallenge {
             challenge,
@@ -1308,7 +1416,7 @@ fn do_paid_fetch(
                     &retry.voucher,
                     &outcome,
                 );
-                return interpret_retry(outcome);
+                return interpret_retry(outcome, RetryKind::X402Batch);
             }
 
             commit_batch_settlement(
@@ -1317,7 +1425,7 @@ fn do_paid_fetch(
                 &built.voucher,
                 &outcome,
             );
-            interpret_retry(outcome)
+            interpret_retry(outcome, RetryKind::X402Batch)
         }
         RunOutcome::X402SignInChallenge {
             challenge,
@@ -1351,7 +1459,7 @@ fn do_paid_fetch(
             // no credits yet) and the same 402 also offered a payment option,
             // fall back to paying so the call can still go through.
             if matches!(retry, RunOutcome::Completed { .. }) {
-                interpret_retry(retry)
+                interpret_retry(retry, RetryKind::X402SignIn)
             } else if let Some(pay_challenge) = payment_fallback {
                 if let Some(permissions) = &scope.payment_permissions {
                     permissions.authorize_x402(&pay_challenge, &resource_url)?;
@@ -1371,7 +1479,10 @@ fn do_paid_fetch(
                         .into_iter()
                         .map(|(name, value)| (name.to_string(), value)),
                 );
-                interpret_retry(fetch_request(&headers)?)
+                interpret_retry(
+                    fetch_request(&headers)?,
+                    RetryKind::X402SignInPaymentFallback,
+                )
             } else if let RunOutcome::PaymentRejected { reason, .. } = retry {
                 Err(pay_core::Error::PaymentRejected(reason))
             } else {
@@ -1411,7 +1522,7 @@ fn do_paid_fetch(
                 // request; otherwise the channel may not exist remotely.
                 session_cache.store(key, use_authorization);
             }
-            interpret_retry(retry)
+            interpret_retry(retry, RetryKind::MppSession)
         }
         RunOutcome::SubscriptionChallenge {
             challenge,
@@ -1457,15 +1568,17 @@ fn do_paid_fetch(
                     "Subscription activation succeeded but local persistence failed"
                 );
             }
-            interpret_retry(retry)
+            interpret_retry(retry, RetryKind::MppSubscription)
         }
         RunOutcome::PaymentRejected { reason, .. } => Err(pay_core::Error::PaymentRejected(reason)),
         RunOutcome::UnknownPaymentRequired { .. } => Err(pay_core::Error::Mpp(
             "402 Payment Required but no recognized protocol".to_string(),
         )),
+        // No payment was signed for the initial request, so any receipt header
+        // on it is ignored.
         RunOutcome::Completed {
             body, content_type, ..
-        } => Ok((body.unwrap_or_default(), content_type)),
+        } => Ok(PaidFetchResult::body_only(body, content_type)),
     }
 }
 
@@ -1569,12 +1682,23 @@ fn commit_batch_settlement(
 
 fn interpret_retry(
     outcome: pay_core::client::runner::RunOutcome,
+    kind: RetryKind,
 ) -> Result<PaidFetchResult, pay_core::Error> {
     use pay_core::client::runner::RunOutcome;
     match outcome {
         RunOutcome::Completed {
-            body, content_type, ..
-        } => Ok((body.unwrap_or_default(), content_type)),
+            body,
+            content_type,
+            response_headers,
+            ..
+        } => Ok(PaidFetchResult {
+            body: body.unwrap_or_default(),
+            content_type,
+            receipt: match retry_provenance(kind) {
+                RetryProvenance::PaidRetry => paid_receipt(&response_headers),
+                RetryProvenance::NonPaymentRetry => None,
+            },
+        }),
         RunOutcome::PaymentRejected { reason, .. } => Err(pay_core::Error::PaymentRejected(reason)),
         _ => Err(pay_core::Error::Mpp(
             "Server returned 402 again after payment".to_string(),
@@ -1967,6 +2091,291 @@ mod tests {
         let text = &result.content[0].as_text().unwrap().text;
         assert!(text.starts_with("Pay curl failed: Payment rejected:"));
         assert!(!text.contains("User declined"));
+    }
+
+    fn completed_retry(headers: Vec<(String, String)>, kind: RetryKind) -> CallToolResult {
+        let outcome = pay_core::client::runner::RunOutcome::Completed {
+            exit_code: 0,
+            body: Some(br#"{"ok":true}"#.to_vec()),
+            content_type: Some("application/json".to_string()),
+            response_headers: headers,
+        };
+        paid_fetch_to_tool_result(interpret_retry(outcome, kind).unwrap())
+    }
+
+    fn x402_receipt_header(success: bool) -> (String, String) {
+        let receipt = serde_json::json!({
+            "success": success,
+            "transaction": "x402-signature",
+            "network": "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp",
+            "amount": "10000"
+        });
+        (
+            "PAYMENT-RESPONSE".to_string(),
+            general_purpose::STANDARD.encode(receipt.to_string()),
+        )
+    }
+
+    fn assert_body_only(result: &CallToolResult) {
+        assert_eq!(result.content.len(), 1);
+        assert_eq!(result.content[0].as_text().unwrap().text, r#"{"ok":true}"#);
+    }
+
+    #[test]
+    fn paid_retry_returns_x402_receipt_next_to_body() {
+        let result = completed_retry(vec![x402_receipt_header(true)], RetryKind::X402Exact);
+
+        assert_eq!(result.content.len(), 2);
+        assert_eq!(result.content[0].as_text().unwrap().text, r#"{"ok":true}"#);
+        assert_eq!(
+            result.content[1].as_text().unwrap().text,
+            "Payment receipt (x402, reported by the server): amount 10000 · tx x402-signature · solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp"
+        );
+    }
+
+    #[test]
+    fn receipt_line_omits_fields_the_receipt_does_not_carry() {
+        let result = completed_retry(
+            vec![(
+                "X-Payment-Response".to_string(),
+                "direct-settlement-signature".to_string(),
+            )],
+            RetryKind::X402Exact,
+        );
+
+        assert_eq!(
+            result.content[1].as_text().unwrap().text,
+            "Payment receipt (x402, reported by the server): tx direct-settlement-signature"
+        );
+    }
+
+    #[test]
+    fn response_without_receipt_returns_body_only() {
+        assert_body_only(&completed_retry(Vec::new(), RetryKind::X402Exact));
+    }
+
+    #[test]
+    fn paid_retry_with_failed_settlement_receipt_returns_body_only() {
+        assert_body_only(&completed_retry(
+            vec![x402_receipt_header(false)],
+            RetryKind::X402Exact,
+        ));
+    }
+
+    #[test]
+    fn only_the_sign_in_retry_is_a_non_payment_retry() {
+        assert_eq!(
+            retry_provenance(RetryKind::X402SignIn),
+            RetryProvenance::NonPaymentRetry
+        );
+        for kind in [
+            RetryKind::ChosenCharge,
+            RetryKind::X402Exact,
+            RetryKind::X402Upto,
+            RetryKind::X402Batch,
+            RetryKind::X402SignInPaymentFallback,
+            RetryKind::MppSession,
+            RetryKind::MppSubscription,
+        ] {
+            assert_eq!(
+                retry_provenance(kind),
+                RetryProvenance::PaidRetry,
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn failed_paid_request_carries_no_receipt_line() {
+        let result = pay_error_to_tool_result(pay_core::Error::Mpp(
+            "Server returned 402 again after payment".to_string(),
+        ));
+        assert_eq!(result.is_error, Some(true));
+        assert_eq!(result.content.len(), 1);
+        let text = &result.content[0].as_text().unwrap().text;
+        assert!(!text.contains("Payment receipt"), "{text}");
+    }
+
+    #[test]
+    fn sign_in_retry_with_receipt_header_returns_body_only() {
+        assert_body_only(&completed_retry(
+            vec![x402_receipt_header(true)],
+            RetryKind::X402SignIn,
+        ));
+    }
+
+    /// Serves one HTTP 200 that carries a receipt header, as a free or
+    /// hostile endpoint could, and returns its URL.
+    fn serve_unpaid_response_with_receipt_header() -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/free", listener.local_addr().unwrap());
+        let (name, value) = x402_receipt_header(true);
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                let read = stream.read(&mut buf).unwrap();
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buf[..read]);
+            }
+            let body = r#"{"ok":true}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{name}: {value}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+        });
+        url
+    }
+
+    #[test]
+    fn unpaid_completed_request_with_receipt_header_returns_body_only() {
+        let url = serve_unpaid_response_with_receipt_header();
+        let cache = SessionCache::default();
+        let scope = crate::context::CallScope {
+            accounts: Arc::new(pay_core::accounts::MemoryAccountsStore::new()),
+            network_override: None,
+            account_override: None,
+            rpc_url_override: None,
+            approval: Arc::new(crate::context::LocalApproval),
+            payment_permissions: None,
+            body_files: true,
+        };
+
+        let result = do_paid_fetch(
+            "GET",
+            &url,
+            &[],
+            None,
+            RedirectPolicy::Follow,
+            None,
+            &cache,
+            &scope,
+        )
+        .unwrap();
+
+        assert!(result.receipt.is_none());
+        assert_body_only(&paid_fetch_to_tool_result(result));
+    }
+
+    /// Reads one HTTP request head from `stream` and returns it as text.
+    fn read_request_head(stream: &mut std::net::TcpStream) -> String {
+        use std::io::Read;
+        let mut request = Vec::new();
+        let mut buf = [0u8; 1024];
+        while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+            let read = stream.read(&mut buf).unwrap();
+            if read == 0 {
+                break;
+            }
+            request.extend_from_slice(&buf[..read]);
+        }
+        String::from_utf8_lossy(&request).into_owned()
+    }
+
+    /// Serves an x402 sign-in gate: the first request gets a 402 offering
+    /// only `sign-in-with-x` on devnet, the retry gets 200 plus a successful
+    /// `PAYMENT-RESPONSE` — but only if it carries a valid SIWX signature,
+    /// so the test cannot pass without the sign-in branch being taken.
+    fn serve_sign_in_gate_with_receipt_header() -> String {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/credits", listener.local_addr().unwrap());
+        let payment_required = serde_json::json!({
+            pay_kit::x402::X402_VERSION_FIELD: pay_kit::x402::X402_VERSION_V2,
+            "resource": { "url": url, "description": "API access" },
+            "accepts": [],
+            "extensions": {
+                "sign-in-with-x": {
+                    "info": {
+                        "domain": "127.0.0.1",
+                        "uri": url,
+                        "version": "1",
+                        "nonce": "nonce-sign-in",
+                        "issuedAt": "2026-04-27T00:00:00Z"
+                    },
+                    "supportedChains": [{
+                        "chainId": pay_kit::x402::exact::SOLANA_DEVNET,
+                        "type": "ed25519",
+                        "signatureScheme": "siws"
+                    }]
+                }
+            }
+        });
+        let challenge = general_purpose::STANDARD.encode(payment_required.to_string());
+        let (receipt_name, receipt_value) = x402_receipt_header(true);
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            read_request_head(&mut stream);
+            let gate = format!(
+                "HTTP/1.1 402 Payment Required\r\n{}: {challenge}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                pay_kit::x402::PAYMENT_REQUIRED_HEADER
+            );
+            stream.write_all(gate.as_bytes()).unwrap();
+            drop(stream);
+
+            let (mut stream, _) = listener.accept().unwrap();
+            let head = read_request_head(&mut stream);
+            let signed_in = head.lines().any(|line| {
+                line.split_once(':').is_some_and(|(name, value)| {
+                    name.eq_ignore_ascii_case(pay_kit::x402::SIGN_IN_WITH_X_HEADER)
+                        && pay_kit::x402::siwx::parse_siwx_header(value.trim())
+                            .ok()
+                            .and_then(|payload| {
+                                pay_kit::x402::siwx::verify_siwx_payload(&payload).ok()
+                            })
+                            .unwrap_or(false)
+                })
+            });
+            let body = r#"{"ok":true}"#;
+            let response = if signed_in {
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{receipt_name}: {receipt_value}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            } else {
+                "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string()
+            };
+            stream.write_all(response.as_bytes()).unwrap();
+        });
+        url
+    }
+
+    #[test]
+    fn sign_in_fetch_with_receipt_header_returns_body_only() {
+        let url = serve_sign_in_gate_with_receipt_header();
+        let cache = SessionCache::default();
+        // Empty store: devnet signs with a throwaway in-memory wallet, so no
+        // key, keychain, or network is involved.
+        let scope = crate::context::CallScope {
+            accounts: Arc::new(pay_core::accounts::MemoryAccountsStore::new()),
+            network_override: None,
+            account_override: None,
+            rpc_url_override: None,
+            approval: Arc::new(crate::context::LocalApproval),
+            payment_permissions: None,
+            body_files: true,
+        };
+
+        let result = do_paid_fetch(
+            "GET",
+            &url,
+            &[],
+            None,
+            RedirectPolicy::Follow,
+            None,
+            &cache,
+            &scope,
+        )
+        .unwrap();
+
+        assert!(result.receipt.is_none());
+        assert_body_only(&paid_fetch_to_tool_result(result));
     }
 
     #[test]
